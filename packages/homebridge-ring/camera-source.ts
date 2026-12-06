@@ -36,8 +36,9 @@ import {
   SrtpSession,
   SrtcpSession,
 } from 'werift'
-import type { StreamingSession } from 'ring-client-api/streaming/streaming-session'
 import path from 'node:path'
+import { StreamLease } from './live-stream.ts'
+import type { PersistentLiveStream } from './live-stream.ts'
 
 const __dirname = new URL('.', import.meta.url).pathname,
   mediaDirectory = path.join(__dirname.replace(/\/lib\/?$/, ''), 'media'),
@@ -76,7 +77,7 @@ class StreamingSessionWrapper {
   public start
 
   constructor(
-    streamingSession: StreamingSession,
+    streamingSession: StreamLease,
     prepareStreamRequest: PrepareStreamRequest,
     ringCamera: RingCamera,
     start: number,
@@ -324,14 +325,24 @@ class StreamingSessionWrapper {
   }
 }
 
+export interface CameraSourceOptions {
+  /** Serve live view from this always-on call when it is open */
+  persistentStream?: PersistentLiveStream
+}
+
+// how long live view waits for the always-on call before starting its own
+const persistentStreamWaitMs = 3000
+
 export class CameraSource implements CameraStreamingDelegate {
   public controller
   private sessions: { [sessionKey: string]: StreamingSessionWrapper } = {}
   private cachedSnapshot?: Buffer
   private ringCamera
+  private persistentStream
 
-  constructor(ringCamera: RingCamera) {
+  constructor(ringCamera: RingCamera, options: CameraSourceOptions = {}) {
     this.ringCamera = ringCamera
+    this.persistentStream = options.persistentStream
     this.controller = new hap.CameraController({
       cameraStreamCount: 10,
       delegate: this,
@@ -374,6 +385,18 @@ export class CameraSource implements CameraStreamingDelegate {
         },
       },
     })
+  }
+
+  private async startLease() {
+    const sharedLease = await this.persistentStream?.lease(
+      persistentStreamWaitMs,
+    )
+    if (sharedLease) {
+      logInfo(`Using always-on stream for ${this.ringCamera.name}`)
+      return sharedLease
+    }
+
+    return new StreamLease(await this.ringCamera.startLiveCall(), true)
   }
 
   private previousLoadSnapshotPromise?: Promise<any>
@@ -500,7 +523,7 @@ export class CameraSource implements CameraStreamingDelegate {
     logInfo(`Preparing Live Stream for ${this.ringCamera.name}`)
 
     try {
-      const liveCall = await this.ringCamera.startLiveCall(),
+      const liveCall = await this.startLease(),
         session = new StreamingSessionWrapper(
           liveCall,
           request,

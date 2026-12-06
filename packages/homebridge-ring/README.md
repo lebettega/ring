@@ -102,6 +102,7 @@ Only include an optional parameter if you actually need it. Default behavior wit
 | `ffmpegPath` | Uses `ffmpeg-for-homebridge` | A custom path to the `ffmpeg` executable. By default, the static binaries built in [ffmpeg-for-homebridge](https://github.com/oznu/ffmpeg-for-homebridge) will be used. If you prefer to use your own version of ffmpeg, you can pass a complete path, or simply `"ffmpeg"` to use ffmpeg from your `PATH`. |
 | `debug` | false | Turns on additional logging. In particular, ffmpeg logging. |
 | `disableLogs` | false | Turns off all logging |
+| `alwaysOnStreaming` | false | Experimental. Keeps a live stream open to wired cameras so live view starts faster. See [Always-On Streaming](#always-on-streaming-experimental). |
 
 ### Cameras
 
@@ -130,6 +131,16 @@ If you are having issues with your cameras in the Home app, please see the [Came
 If you are having issues with Notifications, please see the [Notification Troubleshooting Wiki](https://github.com/dgreif/ring/wiki/Notification-Troubleshooting)
 
 Note: Although homebridge has support for HomeKit Secure Video (HKSV), I will not be adding it to this plugin. Please see [this issue](https://github.com/dgreif/ring/issues/860#issuecomment-1021584211) for more details.
+
+### Always-On Streaming (Experimental)
+
+Set `alwaysOnStreaming` to `true` to keep a live stream open to each wired camera. Live view in the Home app then uses the open stream instead of waiting for Ring to connect a new one each time. The plugin reconnects automatically when Ring drops the call.
+
+Things to know before you turn it on:
+
+- It never applies to battery cameras.
+- Each camera uploads its stream to Ring continuously, about 1 to 2 Mbps per camera.
+- Ring may show these streams as live views, and may limit or end long sessions. Watch the Homebridge log for repeated reconnects.
 
 ### Supported Devices via Ring Alarm and Ring Smart Lighting Hubs
 

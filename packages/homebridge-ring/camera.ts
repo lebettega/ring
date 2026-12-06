@@ -8,6 +8,7 @@ import type { PlatformAccessory } from 'homebridge'
 import { TargetValueTimer } from './target-value-timer.ts'
 import { delay, logError, logInfo } from 'ring-client-api/util'
 import { firstValueFrom } from 'rxjs'
+import { PersistentLiveStream } from './live-stream.ts'
 
 export class Camera extends BaseDataAccessory<RingCamera> {
   private inHomeDoorbellStatus: boolean | undefined
@@ -27,7 +28,21 @@ export class Camera extends BaseDataAccessory<RingCamera> {
     this.device = device
     this.accessory = accessory
     this.config = config
-    this.cameraSource = new CameraSource(this.device)
+
+    const isWired = !device.operatingOnBattery
+    if (config.alwaysOnStreaming && !isWired) {
+      logInfo(
+        `Always-on streaming skipped for ${device.name} because it runs on battery`,
+      )
+    }
+
+    const persistentStream =
+      config.alwaysOnStreaming && isWired
+        ? new PersistentLiveStream(device)
+        : undefined
+    this.cameraSource = new CameraSource(device, { persistentStream })
+    // keep the call open so live view starts without waiting for Ring
+    persistentStream?.acquire('live-view')
 
     if (!hap.CameraController) {
       const error =
