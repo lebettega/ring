@@ -37,8 +37,11 @@ import {
   SrtcpSession,
 } from 'werift'
 import path from 'node:path'
+import type { Service } from 'homebridge'
 import { StreamLease } from './live-stream.ts'
 import type { PersistentLiveStream } from './live-stream.ts'
+import type { RingRecordingDelegate } from './camera-recording.ts'
+import { getRecordingOptions } from './camera-recording.ts'
 
 const __dirname = new URL('.', import.meta.url).pathname,
   mediaDirectory = path.join(__dirname.replace(/\/lib\/?$/, ''), 'media'),
@@ -328,6 +331,10 @@ class StreamingSessionWrapper {
 export interface CameraSourceOptions {
   /** Serve live view from this always-on call when it is open */
   persistentStream?: PersistentLiveStream
+  /** Enables HomeKit Secure Video */
+  recordingDelegate?: RingRecordingDelegate
+  /** Motion sensor that triggers HomeKit Secure Video recordings */
+  motionService?: Service
 }
 
 // how long live view waits for the always-on call before starting its own
@@ -343,6 +350,7 @@ export class CameraSource implements CameraStreamingDelegate {
   constructor(ringCamera: RingCamera, options: CameraSourceOptions = {}) {
     this.ringCamera = ringCamera
     this.persistentStream = options.persistentStream
+    const { recordingDelegate, motionService } = options
     this.controller = new hap.CameraController({
       cameraStreamCount: 10,
       delegate: this,
@@ -384,6 +392,15 @@ export class CameraSource implements CameraStreamingDelegate {
           ],
         },
       },
+      ...(recordingDelegate
+        ? {
+            recording: {
+              options: getRecordingOptions(),
+              delegate: recordingDelegate,
+            },
+            sensors: { motion: motionService ?? true },
+          }
+        : {}),
     })
   }
 

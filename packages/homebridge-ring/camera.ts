@@ -9,6 +9,7 @@ import { TargetValueTimer } from './target-value-timer.ts'
 import { delay, logError, logInfo } from 'ring-client-api/util'
 import { firstValueFrom } from 'rxjs'
 import { PersistentLiveStream } from './live-stream.ts'
+import { RingRecordingDelegate } from './camera-recording.ts'
 
 export class Camera extends BaseDataAccessory<RingCamera> {
   private inHomeDoorbellStatus: boolean | undefined
@@ -29,21 +30,6 @@ export class Camera extends BaseDataAccessory<RingCamera> {
     this.accessory = accessory
     this.config = config
 
-    const isWired = !device.operatingOnBattery
-    if (config.alwaysOnStreaming && !isWired) {
-      logInfo(
-        `Always-on streaming skipped for ${device.name} because it runs on battery`,
-      )
-    }
-
-    const persistentStream =
-      config.alwaysOnStreaming && isWired
-        ? new PersistentLiveStream(device)
-        : undefined
-    this.cameraSource = new CameraSource(device, { persistentStream })
-    // keep the call open so live view starts without waiting for Ring
-    persistentStream?.acquire('live-view')
-
     if (!hap.CameraController) {
       const error =
         'HAP CameraController not found.  Please make sure you are on homebridge version 1.0.0 or newer'
@@ -52,9 +38,50 @@ export class Camera extends BaseDataAccessory<RingCamera> {
     }
 
     const { Characteristic, Service } = hap,
-      { ChargingState, StatusLowBattery } = Characteristic
+      { ChargingState, StatusLowBattery } = Characteristic,
+      isWired = !device.operatingOnBattery,
+      enableHksv = Boolean(config.enableHomeKitSecureVideo)
+
+    if (config.alwaysOnStreaming && !isWired) {
+      logInfo(
+        `Always-on streaming skipped for ${device.name} because it runs on battery`,
+      )
+    }
+
+    const persistentStream =
+        config.alwaysOnStreaming && isWired
+          ? new PersistentLiveStream(device)
+          : undefined,
+      recordingDelegate = enableHksv
+        ? new RingRecordingDelegate(device, persistentStream)
+        : undefined
+
+    this.cameraSource = new CameraSource(device, {
+      persistentStream,
+      recordingDelegate,
+      // HKSV records when this motion sensor reports motion
+      motionService: enableHksv
+        ? this.getService(Service.MotionSensor)
+        : undefined,
+    })
 
     accessory.configureController(this.cameraSource.controller)
+
+    const { recordingManagement } = this.cameraSource.controller
+    if (recordingDelegate && recordingManagement) {
+      recordingDelegate.setController(this.cameraSource.controller)
+      this.markServicesInUse(
+        recordingManagement.recordingManagementService,
+        recordingManagement.operatingModeService,
+        recordingManagement.dataStreamManagement.getService(),
+      )
+      this.device.onMotionDetected
+        .pipe(filter(Boolean))
+        .subscribe(() => recordingDelegate.onMotionDetected())
+    }
+
+    // keep the call open so live view starts without waiting for Ring
+    persistentStream?.acquire('live-view')
 
     this.registerCharacteristic({
       characteristicType: Characteristic.Mute,
@@ -68,7 +95,7 @@ export class Camera extends BaseDataAccessory<RingCamera> {
       getValue: () => false,
     })
 
-    if (!config.hideCameraMotionSensor) {
+    if (!config.hideCameraMotionSensor || enableHksv) {
       this.registerObservableCharacteristic({
         characteristicType: Characteristic.MotionDetected,
         serviceType: Service.MotionSensor,
