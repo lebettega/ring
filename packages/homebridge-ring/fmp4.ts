@@ -137,14 +137,80 @@ function forEachChildBox(
   }
 }
 
+/** Reads a traf's track id, decode time and duration, all in track time */
+function readTraf(data: Buffer, trafOffset: number, trafSize: number) {
+  let trackId: number | undefined,
+    defaultSampleDuration = 0,
+    duration = 0n,
+    tfdtOffset: number | undefined
+
+  forEachChildBox(
+    data,
+    trafOffset + 8,
+    trafOffset + trafSize,
+    (type, offset) => {
+      // full boxes: size (4), type (4), version (1), flags (3), then fields
+      const flags = data.readUInt32BE(offset + 8) & 0xffffff
+
+      if (type === 'tfhd') {
+        trackId = data.readUInt32BE(offset + 12)
+        // skip base_data_offset and sample_description_index when present
+        const durationOffset =
+          offset + 16 + (flags & 0x1 ? 8 : 0) + (flags & 0x2 ? 4 : 0)
+        if (flags & 0x8) {
+          defaultSampleDuration = data.readUInt32BE(durationOffset)
+        }
+      } else if (type === 'tfdt') {
+        tfdtOffset = offset
+      } else if (type === 'trun') {
+        const sampleCount = data.readUInt32BE(offset + 12)
+        if (!(flags & 0x100)) {
+          duration += BigInt(sampleCount) * BigInt(defaultSampleDuration)
+          return
+        }
+
+        // skip data_offset and first_sample_flags when present; each sample
+        // then has its duration first, followed by the other fields present
+        let sampleOffset =
+          offset + 16 + (flags & 0x1 ? 4 : 0) + (flags & 0x4 ? 4 : 0)
+        const sampleSize =
+          4 +
+          (flags & 0x200 ? 4 : 0) +
+          (flags & 0x400 ? 4 : 0) +
+          (flags & 0x800 ? 4 : 0)
+        for (let i = 0; i < sampleCount; i++) {
+          duration += BigInt(data.readUInt32BE(sampleOffset))
+          sampleOffset += sampleSize
+        }
+      }
+    },
+  )
+
+  return { trackId, duration, tfdtOffset }
+}
+
 /**
- * Tracks the first decode time of each track in a recording, so that every
- * recording starts at time zero even though its fragments come from a long
- * running ffmpeg process.
+ * Rewrites fragment times so that every recording starts at time zero and
+ * runs without gaps, even though its fragments come from a long running
+ * ffmpeg process, or from a second one after the camera's call was replaced.
  */
 export class FragmentTimeRebaser {
   private readonly firstDecodeTime = new Map<number, bigint>()
+  /** Where each track's next fragment starts if the source changes */
+  private readonly endTime = new Map<number, bigint>()
+  private readonly sourceStartTime = new Map<number, bigint>()
   private sequenceNumber = 1
+
+  /**
+   * Call when the following fragments come from a new ffmpeg process. They
+   * continue where the previous fragments ended.
+   */
+  startNewSource() {
+    this.firstDecodeTime.clear()
+    this.endTime.forEach((time, trackId) =>
+      this.sourceStartTime.set(trackId, time),
+    )
+  }
 
   /**
    * Returns a copy of `fragment` (moof + mdat) with each track's
@@ -174,45 +240,40 @@ export class FragmentTimeRebaser {
             return
           }
 
-          let trackId: number | undefined
-          forEachChildBox(
+          const { trackId, duration, tfdtOffset } = readTraf(
             data,
-            childOffset + 8,
-            childOffset + childSize,
-            (trafChild, trafChildOffset) => {
-              if (trafChild === 'tfhd') {
-                // full box: version/flags (4) then track_ID (4)
-                trackId = data.readUInt32BE(trafChildOffset + 12)
-                return
-              }
-
-              if (trafChild !== 'tfdt' || trackId === undefined) {
-                return
-              }
-
-              const version = data.readUInt8(trafChildOffset + 8),
-                timeOffset = trafChildOffset + 12,
-                decodeTime =
-                  version === 1
-                    ? data.readBigUInt64BE(timeOffset)
-                    : BigInt(data.readUInt32BE(timeOffset))
-
-              if (!this.firstDecodeTime.has(trackId)) {
-                this.firstDecodeTime.set(trackId, decodeTime)
-              }
-
-              let rebased = decodeTime - this.firstDecodeTime.get(trackId)!
-              if (rebased < 0n) {
-                rebased = 0n
-              }
-
-              if (version === 1) {
-                data.writeBigUInt64BE(rebased, timeOffset)
-              } else {
-                data.writeUInt32BE(Number(rebased), timeOffset)
-              }
-            },
+            childOffset,
+            childSize,
           )
+          if (trackId === undefined || tfdtOffset === undefined) {
+            return
+          }
+
+          const version = data.readUInt8(tfdtOffset + 8),
+            timeOffset = tfdtOffset + 12,
+            decodeTime =
+              version === 1
+                ? data.readBigUInt64BE(timeOffset)
+                : BigInt(data.readUInt32BE(timeOffset))
+
+          if (!this.firstDecodeTime.has(trackId)) {
+            this.firstDecodeTime.set(trackId, decodeTime)
+          }
+
+          let rebased =
+            decodeTime -
+            this.firstDecodeTime.get(trackId)! +
+            (this.sourceStartTime.get(trackId) ?? 0n)
+          if (rebased < 0n) {
+            rebased = 0n
+          }
+          this.endTime.set(trackId, rebased + duration)
+
+          if (version === 1) {
+            data.writeBigUInt64BE(rebased, timeOffset)
+          } else {
+            data.writeUInt32BE(Number(rebased), timeOffset)
+          }
         },
       )
     })

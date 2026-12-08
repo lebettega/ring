@@ -3,7 +3,7 @@
  * local ffmpeg, standing in for a Ring camera's WebRTC call. Proves that
  * Ring-shaped RTP becomes a valid fragmented mp4 recording for HomeKit.
  */
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -11,7 +11,10 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { setFfmpegPath } from 'ring-client-api/ffmpeg'
 import type { RecordingPacket } from 'homebridge'
 import { hap } from './harness.ts'
-import { RingRecordingDelegate } from '../camera-recording.ts'
+import {
+  getRecordingOptions,
+  RingRecordingDelegate,
+} from '../camera-recording.ts'
 import { PersistentLiveStream } from '../live-stream.ts'
 import { fakeCamera, hasFfmpeg } from './fake-ring-call.ts'
 
@@ -64,7 +67,7 @@ function probe(packets: RecordingPacket[]) {
     '-v',
     'error',
     '-show_entries',
-    'stream=codec_name,codec_type,sample_rate:format=duration',
+    'stream=codec_name,codec_type,sample_rate,level:format=duration',
     '-of',
     'json',
     file,
@@ -78,6 +81,37 @@ function firstVideoDecodeTime(fragment: Buffer) {
   return version === 1
     ? fragment.readBigUInt64BE(tfdt + 8)
     : BigInt(fragment.readUInt32BE(tfdt + 8))
+}
+
+describe('HomeKit Secure Video recording options', () => {
+  it('offers only the H.264 format the copied Ring video is labeled with', () => {
+    const { parameters } = getRecordingOptions().video
+    expect(parameters.profiles).toEqual([hap.H264Profile.HIGH])
+    expect(parameters.levels).toEqual([hap.H264Level.LEVEL4_0])
+  })
+})
+
+/** pids of this process's ffmpeg children writing fragmented mp4 */
+function recordingFfmpegPids() {
+  return execFileSync('ps', ['-o', 'pid=,ppid=,command=', '-A'])
+    .toString()
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter(
+      ([, ppid, ...command]) =>
+        Number(ppid) === process.pid &&
+        command.join(' ').includes('frag_keyframe'),
+    )
+    .map(([pid]) => Number(pid))
+}
+
+function isRunning(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
 }
 
 describe.skipIf(!hasFfmpeg)('HomeKit Secure Video recording', () => {
@@ -116,7 +150,12 @@ describe.skipIf(!hasFfmpeg)('HomeKit Secure Video recording', () => {
     const { streams, format } = probe(packets)
     expect(streams).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ codec_type: 'video', codec_name: 'h264' }),
+        // relabeled to level 4.0, the only level offered to HomeKit
+        expect.objectContaining({
+          codec_type: 'video',
+          codec_name: 'h264',
+          level: 40,
+        }),
         expect.objectContaining({
           codec_type: 'audio',
           codec_name: 'aac',
@@ -167,4 +206,111 @@ describe.skipIf(!hasFfmpeg)('HomeKit Secure Video recording', () => {
     const { format } = probe(packets)
     expect(Number(format.duration)).toBeGreaterThan(3)
   }, 60000)
+
+  it('stops the recording ffmpeg when Ring ends the always-on call', async () => {
+    // big, noisy frames with a key frame every 2 seconds, so ffmpeg holds
+    // more than a pipe buffer of output when it is asked to stop
+    const camera = fakeCamera(
+      'testsrc2=size=640x360:rate=15,noise=alls=80:allf=t',
+      30,
+    )
+    persistentStream = new PersistentLiveStream(camera)
+    persistentStream.acquire('test')
+    delegate = new RingRecordingDelegate(camera, persistentStream)
+    delegate.updateRecordingConfiguration(configuration)
+    delegate.updateRecordingActive(true)
+
+    // let the prebuffer pipeline run partway into a fragment
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+    const pids = recordingFfmpegPids()
+    expect(pids).toHaveLength(1)
+
+    try {
+      // Ring ends always-on calls on its own (answered_timeout)
+      camera.calls[0].stop()
+
+      const deadline = Date.now() + 10000
+      while (pids.some(isRunning) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+      expect(pids.filter(isRunning)).toEqual([])
+    } finally {
+      pids.filter(isRunning).forEach((pid) => process.kill(pid, 'SIGKILL'))
+    }
+  }, 60000)
+
+  it('restarts the prebuffer pipeline when ffmpeg gives up waiting for video', async () => {
+    // a key frame every 10 seconds, and the fake camera ignores key frame
+    // requests, so a pipeline started between key frames finds no video
+    const camera = fakeCamera('testsrc=size=640x360:rate=15', 150)
+    persistentStream = new PersistentLiveStream(camera)
+    persistentStream.acquire('test')
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+
+    delegate = new RingRecordingDelegate(camera, persistentStream)
+    delegate.updateRecordingConfiguration(configuration)
+    delegate.updateRecordingActive(true)
+
+    const deadline = Date.now() + 35000
+    let fragments = 0
+    while (Date.now() < deadline) {
+      const pipeline = (delegate as any).prebufferPipeline
+      fragments = pipeline?.getPrebuffer(60000).length ?? 0
+      if (fragments > 0) {
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+
+    expect(fragments).toBeGreaterThan(0)
+    // the same always-on call, no new one
+    expect(camera.calls).toHaveLength(1)
+  }, 60000)
+
+  it('continues a recording on the next call when Ring ends the always-on call', async () => {
+    const camera = fakeCamera()
+    persistentStream = new PersistentLiveStream(camera)
+    persistentStream.acquire('test')
+    delegate = new RingRecordingDelegate(camera, persistentStream)
+    delegate.updateRecordingConfiguration(configuration)
+    delegate.updateRecordingActive(true)
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+
+    const packets = await record(delegate, 12, (packet) => {
+      // Ring ends the call while the recording runs
+      if (camera.calls.length === 1 && !packet.data.includes('moov')) {
+        camera.calls[0].stop()
+      }
+    })
+
+    // the always-on stream reconnected, and the recording went on with it
+    expect(camera.calls).toHaveLength(2)
+    expect(packets).toHaveLength(13)
+    expect(packets.some((packet) => packet.isLast)).toBe(false)
+
+    // one continuous timeline across both calls
+    const times = packets.slice(1).map((p) => firstVideoDecodeTime(p.data))
+    expect(times[0]).toBe(0n)
+    times.slice(1).forEach((time, i) => {
+      expect(time).toBeGreaterThan(times[i])
+    })
+
+    // and it decodes from start to end as one video
+    const file = path.join(mkdtempSync(path.join(tmpdir(), 'hksv-')), 'r.mp4')
+    writeFileSync(file, Buffer.concat(packets.map((p) => p.data)))
+    const decode = spawnSync('ffmpeg', [
+      '-v',
+      'error',
+      '-i',
+      file,
+      '-map',
+      '0:v',
+      '-f',
+      'null',
+      '-',
+    ])
+    expect(decode.status).toBe(0)
+    expect(decode.stderr.toString()).toBe('')
+    expect(Number(probe(packets).format.duration)).toBeGreaterThan(8)
+  }, 90000)
 })

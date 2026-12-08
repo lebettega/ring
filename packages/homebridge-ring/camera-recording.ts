@@ -9,7 +9,7 @@ import type {
 } from 'homebridge'
 import { logDebug, logError, logInfo } from 'ring-client-api/util'
 import type { Subscription } from 'rxjs'
-import { ReplaySubject, Subject } from 'rxjs'
+import { firstValueFrom, map, merge, ReplaySubject, Subject, timer } from 'rxjs'
 import { hap } from './hap.ts'
 import type { Fmp4Fragment } from './fmp4.ts'
 import { Fmp4Segmenter, FragmentTimeRebaser } from './fmp4.ts'
@@ -26,7 +26,12 @@ const fragmentLengthMs = 4000,
   // keep an on-demand call open this long after a recording, for the next event
   onDemandIdleMs = 30000,
   // extra fragments kept beyond the prebuffer, in case fragments are long
-  prebufferSlackMs = 8000
+  prebufferSlackMs = 8000,
+  // wait before starting the prebuffer pipeline again after ffmpeg exits
+  prebufferRetryMs = 2000,
+  // how long a recording waits for video from the next call when Ring ends
+  // the always-on call under it
+  nextCallWaitMs = 15000
 
 export function getRecordingOptions(): CameraRecordingOptions {
   const { H264Profile, H264Level, AudioRecordingSamplerate } = hap
@@ -42,9 +47,11 @@ export function getRecordingOptions(): CameraRecordingOptions {
     video: {
       type: hap.VideoCodecType.H264,
       parameters: {
-        // Ring's video is copied as is, so offer every profile and level
-        profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
-        levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
+        // Ring's video is copied, not encoded, so offer only what Ring sends:
+        // High profile. Ring marks it level 4.1, which HomeKit can't select;
+        // the pipeline relabels it 4.0 (see videoArgs).
+        profiles: [H264Profile.HIGH],
+        levels: [H264Level.LEVEL4_0],
       },
       // the sizes HAP-NodeJS's own HKSV example offers; HomeKit picks one,
       // but Ring's video is copied at its own size either way
@@ -78,6 +85,15 @@ export function getRecordingOptions(): CameraRecordingOptions {
     },
   }
 }
+
+/**
+ * Copy Ring's H.264 without encoding it, and mark it level 4.0 (level_idc
+ * 40) so it matches the level HomeKit selected. Ring's 1080p streams say 4.1,
+ * but for High profile 4.0 and 4.1 differ only in maximum bitrate (20 vs 50
+ * Mbps), and Ring streams stay around 2 Mbps. Write the level as `40`: the
+ * filter reads `4.0` as level_idc 4, which is not a valid level.
+ */
+export const videoArgs = ['-vcodec', 'copy', '-bsf:v', 'h264_metadata=level=40']
 
 const samplerateHz = [8000, 16000, 24000, 32000, 44100, 48000]
 
@@ -178,7 +194,7 @@ export class RecordingPipeline {
               `${audio.bitrateKbps}k`,
             ]
           : ['-an'],
-        video: ['-vcodec', 'copy'],
+        video: videoArgs,
         output: [
           '-f',
           'mp4',
@@ -221,6 +237,21 @@ export class RecordingPipeline {
     this.lease.stop()
     this.onEnded.next()
   }
+}
+
+/** Resolves with the pipeline's init segment, or undefined if none comes */
+function waitForInit(pipeline: RecordingPipeline, timeoutMs: number) {
+  return firstValueFrom(
+    merge(
+      pipeline.onInit,
+      merge(pipeline.onEnded, timer(timeoutMs)).pipe(map(() => undefined)),
+    ),
+  )
+}
+
+interface QueuedFragment extends Fmp4Fragment {
+  /** The first fragment from a new ffmpeg process, after a call was replaced */
+  newSource?: boolean
 }
 
 /** Waits for the next value from a queue fed by subscriptions */
@@ -284,9 +315,10 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
   private configuration?: CameraRecordingConfiguration
   private prebufferPipeline?: RecordingPipeline
   private prebufferSubscription?: Subscription
+  private prebufferRetryTimer?: ReturnType<typeof setTimeout>
   private onDemandPipeline?: Promise<RecordingPipeline | undefined>
   private onDemandIdleTimer?: ReturnType<typeof setTimeout>
-  private readonly openStreams = new Map<number, AsyncQueue<Fmp4Fragment>>()
+  private readonly openStreams = new Map<number, AsyncQueue<QueuedFragment>>()
   private readonly streamsClosedByHomeKit = new Set<number>()
 
   constructor(camera: RingCamera, persistentStream?: PersistentLiveStream) {
@@ -337,11 +369,19 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
     this.restartPrebuffer()
   }
 
+  private stopPrebufferPipeline() {
+    clearTimeout(this.prebufferRetryTimer)
+    this.prebufferRetryTimer = undefined
+    // clear it first, so its onEnded doesn't schedule a restart
+    const pipeline = this.prebufferPipeline
+    this.prebufferPipeline = undefined
+    pipeline?.stop()
+  }
+
   private restartPrebuffer() {
     this.prebufferSubscription?.unsubscribe()
     this.prebufferSubscription = undefined
-    this.prebufferPipeline?.stop()
-    this.prebufferPipeline = undefined
+    this.stopPrebufferPipeline()
 
     const { persistentStream, configuration } = this
     if (!persistentStream) {
@@ -357,23 +397,54 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
     persistentStream.acquire(prebufferConsumer)
     this.prebufferSubscription = persistentStream.onSessionChange.subscribe(
       (session) => {
-        this.prebufferPipeline?.stop()
-        this.prebufferPipeline = undefined
+        this.stopPrebufferPipeline()
 
         if (!session) {
           return
         }
 
-        const pipeline = new RecordingPipeline(
-          new StreamLease(session, false),
-          audio,
-          this.camera.name,
+        // subscribed before any pipeline's lease, so this is set before a
+        // pipeline ends because the call ended
+        let callEnded = false
+        this.prebufferSubscription?.add(
+          session.onCallEnded.subscribe(() => {
+            callEnded = true
+          }),
         )
-        this.prebufferPipeline = pipeline
-        pipeline.start().catch((e) => {
-          logError(e)
-          pipeline.stop()
-        })
+
+        const startPipeline = () => {
+          const pipeline = new RecordingPipeline(
+            new StreamLease(session, false),
+            audio,
+            this.camera.name,
+          )
+          this.prebufferPipeline = pipeline
+
+          // ffmpeg can exit on its own while the call goes on, for example
+          // when no key frame arrives in time at startup. Start it again
+          // rather than going without a prebuffer until the call ends.
+          pipeline.onEnded.subscribe(() => {
+            if (this.prebufferPipeline !== pipeline || callEnded) {
+              return
+            }
+            logInfo(
+              `HomeKit Secure Video stream for ${this.camera.name} stopped, restarting it`,
+            )
+            this.prebufferRetryTimer = setTimeout(() => {
+              this.prebufferRetryTimer = undefined
+              if (this.prebufferPipeline === pipeline && !callEnded) {
+                startPipeline()
+              }
+            }, prebufferRetryMs)
+          })
+
+          pipeline.start().catch((e) => {
+            logError(e)
+            pipeline.stop()
+          })
+        }
+
+        startPipeline()
       },
     )
   }
@@ -482,24 +553,22 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
       }`,
     )
 
-    const queue = new AsyncQueue<Fmp4Fragment>(),
+    const queue = new AsyncQueue<QueuedFragment>(),
       subscriptions: Subscription[] = [],
-      closeQueue = () => queue.close()
+      closeQueue = () => queue.close(),
+      stats = { fragments: 0, bytes: 0 },
+      fromPrebuffer = pipeline === prebuffer
 
     this.openStreams.set(streamId, queue)
     signal?.addEventListener('abort', closeQueue)
 
     try {
-      let initTimer: ReturnType<typeof setTimeout> | undefined
-      const init = await new Promise<Buffer | undefined>((resolve) => {
-        initTimer = setTimeout(() => resolve(undefined), initTimeoutMs)
-        subscriptions.push(
-          pipeline.onInit.subscribe(resolve),
-          pipeline.onEnded.subscribe(() => resolve(undefined)),
-        )
-        signal?.addEventListener('abort', () => resolve(undefined))
-      })
-      clearTimeout(initTimer)
+      const init = await Promise.race([
+        waitForInit(pipeline, initTimeoutMs),
+        new Promise<undefined>((resolve) =>
+          signal?.addEventListener('abort', () => resolve(undefined)),
+        ),
+      ])
 
       if (signal?.aborted || queue.isClosed) {
         return
@@ -511,22 +580,53 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
         )
       }
 
-      const prebufferFragments = pipeline.getPrebuffer(
-        this.configuration?.prebufferLength ?? prebufferLengthMs,
-      )
-      prebufferFragments.forEach((fragment) => queue.push(fragment))
-      subscriptions.push(
-        pipeline.onFragment.subscribe((fragment) => queue.push(fragment)),
-        pipeline.onEnded.subscribe(closeQueue),
-      )
+      // Feeds the queue from `source`. When the source ends because Ring
+      // ended the always-on call, the recording continues with the pipeline
+      // of the next call, as long as it produces the same kind of video.
+      const follow = (source: RecordingPipeline, isNewSource: boolean) => {
+        let newSource = isNewSource
+        subscriptions.push(
+          source.onFragment.subscribe((fragment) => {
+            queue.push(newSource ? { ...fragment, newSource } : fragment)
+            newSource = false
+          }),
+          source.onEnded.subscribe(() => {
+            if (!fromPrebuffer || queue.isClosed) {
+              closeQueue()
+              return
+            }
 
+            this.waitForNextPrebuffer(init, () => queue.isClosed)
+              .then((next) => {
+                if (!next || queue.isClosed) {
+                  closeQueue()
+                  return
+                }
+                logInfo(
+                  `HomeKit Secure Video recording for ${this.camera.name} continues on the new stream`,
+                )
+                follow(next, true)
+              })
+              .catch((e: unknown) => {
+                logError(e)
+                closeQueue()
+              })
+          }),
+        )
+      }
+
+      pipeline
+        .getPrebuffer(this.configuration?.prebufferLength ?? prebufferLengthMs)
+        .forEach((fragment) => queue.push(fragment))
+      follow(pipeline, false)
+
+      stats.bytes += init.length
       yield { data: init, isLast: false }
 
       // Hold one fragment back, so the last one can be marked isLast when the
       // stream ends from our side
       const rebaser = new FragmentTimeRebaser()
-      let held = await queue.next(),
-        fragmentCount = 0
+      let held = await queue.next()
 
       while (held) {
         const next = await queue.next(),
@@ -537,19 +637,24 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
           return
         }
 
-        fragmentCount++
-        yield { data: rebaser.rebase(held.data), isLast }
+        if (held.newSource) {
+          rebaser.startNewSource()
+        }
+        const data = rebaser.rebase(held.data)
+        stats.fragments++
+        stats.bytes += data.length
+        yield { data, isLast }
 
         if (isLast) {
-          logDebug(
-            `HomeKit Secure Video recording for ${this.camera.name} ended after ${fragmentCount} fragments`,
-          )
           return
         }
 
         held = next
       }
     } finally {
+      logInfo(
+        `HomeKit Secure Video recording for ${this.camera.name} sent ${stats.fragments} fragments (${Math.round(stats.bytes / 1024)} KiB) in ${((Date.now() - start) / 1000).toFixed(1)}s`,
+      )
       signal?.removeEventListener('abort', closeQueue)
       subscriptions.forEach((subscription) => subscription.unsubscribe())
       queue.close()
@@ -557,6 +662,31 @@ export class RingRecordingDelegate implements CameraRecordingDelegate {
       this.streamsClosedByHomeKit.delete(streamId)
       this.scheduleOnDemandIdleStop()
     }
+  }
+
+  /**
+   * Waits for the prebuffer pipeline of the next call, for a recording whose
+   * call ended. Resolves undefined when none produces video in time, or when
+   * its video can't follow a recording that started with `init`.
+   */
+  private async waitForNextPrebuffer(init: Buffer, isCancelled: () => boolean) {
+    const deadline = Date.now() + nextCallWaitMs
+
+    while (Date.now() < deadline && this.active && !isCancelled()) {
+      const pipeline = this.prebufferPipeline
+
+      if (pipeline && !pipeline.hasEnded) {
+        const nextInit = await waitForInit(pipeline, deadline - Date.now())
+        if (nextInit) {
+          // fragments can only follow the init segment HomeKit already has
+          return nextInit.equals(init) ? pipeline : undefined
+        }
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+
+    return undefined
   }
 
   acknowledgeStream(streamId: number) {
