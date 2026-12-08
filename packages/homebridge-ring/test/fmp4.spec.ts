@@ -27,16 +27,34 @@ function uint64(value: bigint) {
   return b
 }
 
-function fragment(sequence: number, tracks: [number, bigint][]) {
+/**
+ * `tracks` are [track id, decode time, sample durations]. Sample durations
+ * are written the way ffmpeg writes them: a trun with a data offset, first
+ * sample flags, and a duration and size per sample (flags 0x305).
+ */
+function fragment(sequence: number, tracks: [number, bigint, number[]?][]) {
   return Buffer.concat([
     box(
       'moof',
       fullBox('mfhd', 0, uint32(sequence)),
-      ...tracks.map(([trackId, time]) =>
+      ...tracks.map(([trackId, time, durations]) =>
         box(
           'traf',
           fullBox('tfhd', 0, uint32(trackId)),
           fullBox('tfdt', 1, uint64(time)),
+          ...(durations
+            ? [
+                Buffer.concat([
+                  uint32(20 + durations.length * 8),
+                  Buffer.from('trun', 'ascii'),
+                  uint32(0x305),
+                  uint32(durations.length),
+                  uint32(0),
+                  uint32(0),
+                  ...durations.flatMap((d) => [uint32(d), uint32(100)]),
+                ]),
+              ]
+            : []),
         ),
       ),
     ),
@@ -145,6 +163,21 @@ describe('FragmentTimeRebaser', () => {
       sequence: 2,
       times: { 1: 90000n, 2: 48000n },
     })
+  })
+
+  it('continues where the last fragment ended after a new source starts', () => {
+    const rebaser = new FragmentTimeRebaser()
+    rebaser.rebase(fragment(7, [[1, 900000n, [3000, 3000]]]))
+    // ends at 6000 + 3 * 3000
+    rebaser.rebase(fragment(8, [[1, 906000n, [3000, 3000, 3000]]]))
+
+    // a new ffmpeg process starts its own clock and sequence numbers
+    rebaser.startNewSource()
+    const first = readTimes(rebaser.rebase(fragment(1, [[1, 3750n, [3000]]]))),
+      second = readTimes(rebaser.rebase(fragment(2, [[1, 6750n, [3000]]])))
+
+    expect(first).toEqual({ sequence: 3, times: { 1: 15000n } })
+    expect(second).toEqual({ sequence: 4, times: { 1: 18000n } })
   })
 
   it('does not modify the source fragment', () => {

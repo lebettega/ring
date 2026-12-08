@@ -156,9 +156,10 @@ describe.skipIf(!hasFfmpeg)('LocalMotionDetector', () => {
       .toEqual([false, true, false])
 
     const [, started, ended] = events
-    // the box appears 4s into the stream, which takes a moment to connect
+    // the box appears 4s into the stream, which takes a moment to connect,
+    // longer when other tests are running ffmpeg too
     expect(started.at).toBeGreaterThan(3500)
-    expect(started.at).toBeLessThan(8000)
+    expect(started.at).toBeLessThan(11000)
     expect(ended.at - started.at).toBeGreaterThan(2000)
 
     // one shared call

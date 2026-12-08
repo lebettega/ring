@@ -266,4 +266,51 @@ describe.skipIf(!hasFfmpeg)('HomeKit Secure Video recording', () => {
     // the same always-on call, no new one
     expect(camera.calls).toHaveLength(1)
   }, 60000)
+
+  it('continues a recording on the next call when Ring ends the always-on call', async () => {
+    const camera = fakeCamera()
+    persistentStream = new PersistentLiveStream(camera)
+    persistentStream.acquire('test')
+    delegate = new RingRecordingDelegate(camera, persistentStream)
+    delegate.updateRecordingConfiguration(configuration)
+    delegate.updateRecordingActive(true)
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+
+    const packets = await record(delegate, 12, (packet) => {
+      // Ring ends the call while the recording runs
+      if (camera.calls.length === 1 && !packet.data.includes('moov')) {
+        camera.calls[0].stop()
+      }
+    })
+
+    // the always-on stream reconnected, and the recording went on with it
+    expect(camera.calls).toHaveLength(2)
+    expect(packets).toHaveLength(13)
+    expect(packets.some((packet) => packet.isLast)).toBe(false)
+
+    // one continuous timeline across both calls
+    const times = packets.slice(1).map((p) => firstVideoDecodeTime(p.data))
+    expect(times[0]).toBe(0n)
+    times.slice(1).forEach((time, i) => {
+      expect(time).toBeGreaterThan(times[i])
+    })
+
+    // and it decodes from start to end as one video
+    const file = path.join(mkdtempSync(path.join(tmpdir(), 'hksv-')), 'r.mp4')
+    writeFileSync(file, Buffer.concat(packets.map((p) => p.data)))
+    const decode = spawnSync('ffmpeg', [
+      '-v',
+      'error',
+      '-i',
+      file,
+      '-map',
+      '0:v',
+      '-f',
+      'null',
+      '-',
+    ])
+    expect(decode.status).toBe(0)
+    expect(decode.stderr.toString()).toBe('')
+    expect(Number(probe(packets).format.duration)).toBeGreaterThan(8)
+  }, 90000)
 })
