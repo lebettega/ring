@@ -15,7 +15,7 @@ import type { PlatformAccessory } from 'homebridge'
 import { TargetValueTimer } from './target-value-timer.ts'
 import { delay, logError, logInfo } from 'ring-client-api/util'
 import { combineLatest, firstValueFrom } from 'rxjs'
-import { PersistentLiveStream } from './live-stream.ts'
+import { PersistentLiveStream, warnIfUdpBufferLimited } from './live-stream.ts'
 import { RingRecordingDelegate } from './camera-recording.ts'
 import {
   getMotionSensitivity,
@@ -75,6 +75,10 @@ export class Camera extends BaseDataAccessory<RingCamera> {
       recordingDelegate = enableHksv
         ? new RingRecordingDelegate(device, persistentStream)
         : undefined
+
+    if (persistentStream || recordingDelegate) {
+      warnIfUdpBufferLimited()
+    }
 
     this.cameraSource = new CameraSource(device, {
       persistentStream,

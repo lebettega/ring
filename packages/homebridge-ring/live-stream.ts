@@ -16,6 +16,51 @@ import {
   timeout,
 } from 'rxjs'
 import type { RtpPacket } from 'werift'
+import { readFileSync } from 'node:fs'
+
+/**
+ * UDP receive buffer requested for each ffmpeg that reads a Ring call. A key
+ * frame arrives as a burst of a few hundred packets, and a busy ffmpeg (on a
+ * Raspberry Pi, for example) cannot always read them as fast as they come.
+ * Packets that overflow the buffer are lost for good, which leaves the bottom
+ * of the picture smeared or green until the next key frame.
+ */
+export const udpReceiveBufferBytes = 4 * 1024 * 1024
+
+let checkedUdpBufferLimit = false
+
+/**
+ * Linux silently caps the buffer at net.core.rmem_max, which is only 208 KB
+ * by default. Returns how to raise a limit that is too low.
+ */
+export function udpBufferLimitWarning(limit: number) {
+  if (!(limit > 0) || limit >= udpReceiveBufferBytes) {
+    return undefined
+  }
+
+  return `Linux limits UDP receive buffers to ${Math.round(
+    limit / 1024,
+  )} KB (net.core.rmem_max), which can leave parts of camera recordings and snapshots green or smeared on a busy server. To raise it, run: echo 'net.core.rmem_max=${udpReceiveBufferBytes}' | sudo tee /etc/sysctl.d/99-homebridge-ring.conf && sudo sysctl --system`
+}
+
+/** Logs `udpBufferLimitWarning` for this system, once */
+export function warnIfUdpBufferLimited() {
+  if (checkedUdpBufferLimit) {
+    return
+  }
+  checkedUdpBufferLimit = true
+
+  try {
+    const warning = udpBufferLimitWarning(
+      Number(readFileSync('/proc/sys/net/core/rmem_max', 'utf8').trim()),
+    )
+    if (warning) {
+      logInfo(warning)
+    }
+  } catch {
+    // not Linux, or not readable
+  }
+}
 
 /**
  * One consumer's view of a Ring live call. A lease either owns its call
@@ -52,6 +97,11 @@ export class StreamLease {
   async startTranscoding(ffmpegOptions: FfmpegOptions) {
     const handle = await this.session.startTranscoding({
       ...ffmpegOptions,
+      input: [
+        '-buffer_size',
+        udpReceiveBufferBytes,
+        ...(ffmpegOptions.input ?? []),
+      ],
       // A shared call outlives this lease's ffmpeg processes
       endCallOnExit: this.ownsSession,
     })

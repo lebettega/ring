@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ReplaySubject, Subject } from 'rxjs'
-import { PersistentLiveStream, StreamLease } from '../live-stream.ts'
+import {
+  PersistentLiveStream,
+  StreamLease,
+  udpBufferLimitWarning,
+  udpReceiveBufferBytes,
+} from '../live-stream.ts'
 
 function fakeSession() {
   const onCallEnded = new ReplaySubject<void>(1),
@@ -31,6 +36,18 @@ describe('StreamLease', () => {
     lease.stop()
     expect(session.handle.stop).toHaveBeenCalled()
     expect(session.stop).not.toHaveBeenCalled()
+  })
+
+  it('gives ffmpeg a large UDP receive buffer ahead of its own input options', async () => {
+    const session = fakeSession(),
+      lease = new StreamLease(session as any, false)
+
+    await lease.startTranscoding({ input: ['-vn'], output: [] })
+    expect(session.startTranscoding).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: ['-buffer_size', udpReceiveBufferBytes, '-vn'],
+      }),
+    )
   })
 
   it('an owned lease ends the call when stopped', () => {
@@ -109,5 +126,18 @@ describe('PersistentLiveStream', () => {
   it('does not lease when nobody wants the stream', async () => {
     const stream = new PersistentLiveStream({ name: 'Cam' } as any)
     expect(await stream.lease(10)).toBeUndefined()
+  })
+})
+
+describe('udpBufferLimitWarning', () => {
+  it('explains how to raise the default 208 KB limit', () => {
+    const warning = udpBufferLimitWarning(212992)
+    expect(warning).toContain('208 KB')
+    expect(warning).toContain(`net.core.rmem_max=${udpReceiveBufferBytes}`)
+  })
+
+  it('says nothing when the limit is high enough or unknown', () => {
+    expect(udpBufferLimitWarning(udpReceiveBufferBytes)).toBeUndefined()
+    expect(udpBufferLimitWarning(Number.NaN)).toBeUndefined()
   })
 })
